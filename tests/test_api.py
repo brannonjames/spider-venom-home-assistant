@@ -5,9 +5,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 import json
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from aiohttp import ClientConnectorError
 import pytest
 
 from custom_components.spider_venom.api import (
@@ -46,8 +45,8 @@ def _make_client(session: MagicMock | None = None, thing_name: str = "venom-123"
     )
 
 
-def test_signed_headers_and_signing_key() -> None:
-    """Verify SigV4 headers and key derivation are deterministic."""
+def test_presigned_ws_path_and_signing_key() -> None:
+    """Verify the MQTT WebSocket path and signing key contain required SigV4 data."""
     client = _make_client()
     creds = _Credentials(
         access_key_id="AKIAEXAMPLE",
@@ -57,20 +56,13 @@ def test_signed_headers_and_signing_key() -> None:
         identity_id="us-east-2:id-1",
     )
 
-    headers = client._signed_headers(
-        method="GET",
-        path="/things/venom-123/shadow",
-        query_string="",
-        payload="",
-        credentials=creds,
-        service="iotdata",
-    )
+    path = client._presigned_ws_path(creds)
 
-    assert headers["x-amz-security-token"] == "session-token-value"
-    assert "x-amz-date" in headers
-    assert headers["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/")
-    assert "SignedHeaders=host;x-amz-date;x-amz-security-token" in headers["Authorization"]
-    assert "Signature=" in headers["Authorization"]
+    assert path.startswith("/mqtt?X-Amz-Algorithm=AWS4-HMAC-SHA256")
+    assert "X-Amz-Credential=AKIAEXAMPLE%2F" in path
+    assert "X-Amz-SignedHeaders=host" in path
+    assert "X-Amz-Signature=" in path
+    assert "X-Amz-Security-Token=session-token-value" in path
 
     key1 = client._signing_key("secret-key-value", "20260725", "iotdata")
     key2 = client._signing_key("secret-key-value", "20260725", "iotdata")
@@ -105,22 +97,21 @@ async def test_get_shadow_fetches_and_caches_cognito_credentials() -> None:
     ]
 
     client = _make_client(session)
-    first = await client.async_get_shadow()
-    second = await client.async_get_shadow()
+    with patch.object(client, "_mqtt_shadow_call", return_value=shadow_payload) as mqtt_call:
+        first = await client.async_get_shadow()
+        second = await client.async_get_shadow()
 
     assert first == shadow_payload
     assert second == shadow_payload
     assert session.post.call_count == 2
-    assert session.request.call_count == 2
+    assert mqtt_call.call_count == 2
+    assert all(call.args[1] == "get" for call in mqtt_call.call_args_list)
 
 
 async def test_set_target_temperature_posts_desired_payload() -> None:
     """Verify set_target_temperature sends the expected desired shadow JSON."""
-    session = MagicMock()
     expected_payload = {"state": {"desired": {"heat": {"t2": {"trgt": 300}}}}}
-    session.request.return_value = MockResponse(200, json.dumps(expected_payload))
-
-    client = _make_client(session)
+    client = _make_client()
     client._credentials = _Credentials(
         access_key_id="AKIA1",
         secret_key="SEC1",
@@ -129,37 +120,42 @@ async def test_set_target_temperature_posts_desired_payload() -> None:
         identity_id="us-east-2:abc",
     )
 
-    await client.async_set_target_temperature(300)
+    with patch.object(client, "_mqtt_shadow_call", return_value=expected_payload) as mqtt_call:
+        result = await client.async_set_target_temperature(300)
 
-    call = session.request.call_args
-    assert call.args[0] == "POST"
-    assert call.kwargs["data"] == '{"state":{"desired":{"heat":{"t2":{"trgt":300}}}}}'
-    assert call.kwargs["headers"]["Content-Type"] == "application/json"
+    assert result == expected_payload
+    _, action, message, token = mqtt_call.call_args.args
+    assert action == "update"
+    assert json.loads(message) == {**expected_payload, "clientToken": token}
 
 
-async def test_iot_shadow_errors_raise_api_error() -> None:
-    """Verify HTTP error, invalid JSON, and connection errors raise SpiderVenomApiError."""
-    session = MagicMock()
-    client = _make_client(session)
-    client._credentials = _Credentials(
+async def test_iot_shadow_auth_error_retries_once() -> None:
+    """Verify MQTT authorization errors refresh credentials once, then propagate."""
+    client = _make_client()
+    credentials = _Credentials(
         access_key_id="AKIA1",
         secret_key="SEC1",
         session_token="TOK1",
         expiration=datetime.now(UTC) + timedelta(hours=1),
         identity_id="us-east-2:abc",
     )
+    get_credentials = AsyncMock(return_value=credentials)
+    mqtt_call = MagicMock(
+        side_effect=[
+            SpiderVenomApiError("not authorized", status=403),
+            SpiderVenomApiError("still not authorized", status=403),
+        ]
+    )
 
-    session.request.return_value = MockResponse(500, "server error")
-    with pytest.raises(SpiderVenomApiError, match="HTTP 500"):
+    with (
+        patch.object(client, "_async_get_credentials", get_credentials),
+        patch.object(client, "_mqtt_shadow_call", mqtt_call),
+        pytest.raises(SpiderVenomApiError, match="still not authorized"),
+    ):
         await client.async_get_shadow()
 
-    session.request.return_value = MockResponse(200, "not-json")
-    with pytest.raises(SpiderVenomApiError, match="not JSON"):
-        await client.async_get_shadow()
-
-    session.request.side_effect = ClientConnectorError(MagicMock(), OSError("refused"))
-    with pytest.raises(SpiderVenomApiError, match="could not connect"):
-        await client.async_get_shadow()
+    assert get_credentials.await_count == 2
+    assert mqtt_call.call_count == 2
 
 
 async def test_account_client_login_and_get_devices() -> None:
